@@ -2,26 +2,53 @@ name: Kibtek Bakiye Scraper
 
 on:
   schedule:
-    # Atina saatine (UTC+3) göre 09:00 ve 12:00'de çalışır.
-    # GitHub UTC kullandığı için 3 saat gerisi (06:00 ve 09:00) yazılır.
-    - cron: '0 6,9 * * *'
-  workflow_dispatch: 
+    # Saatler doğrudan Atina saatiyle yazılır; yaz/kış saati geçişini GitHub kendisi ayarlar.
+    # KIBTEK 00:00-08:30 arası bakımda olduğu için ilk deneme 09:07'de.
+    # Diğerleri yedek: GitHub planlı çalışmaları bazen geciktirir/atlar. Günün verisi
+    # alındıysa app.py yedek çalışmaları ~1 dakikada kendiliğinden atlar.
+    # (Dakikalar bilerek :00 değil; tam saat başı GitHub'da en yoğun zaman.)
+    - cron: '7 9 * * *'
+      timezone: 'Europe/Athens'
+    - cron: '23 10 * * *'
+      timezone: 'Europe/Athens'
+    - cron: '41 11 * * *'
+      timezone: 'Europe/Athens'
+    - cron: '17 14 * * *'
+      timezone: 'Europe/Athens'
+    - cron: '13 18 * * *'
+      timezone: 'Europe/Athens'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Kontrolleri atla ve hemen çek (bugün kayıt olsa bile)'
+        type: boolean
+        default: true
+
+# Aynı anda iki çalışma olup çift kayıt oluşmasın
+concurrency:
+  group: kibtek-scraper
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # Workflow'un 60 gün sonra otomatik kapanmasını önlemek için
 
 jobs:
   scrape-and-save:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
     - name: Repoyu Klonla
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
     - name: Python Kurulumu
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
+        python-version: '3.11'
 
     - name: Chrome Kurulumu
-      uses: browser-actions/setup-chrome@latest
+      uses: browser-actions/setup-chrome@v1
 
     - name: Kütüphaneleri Yükle
       run: |
@@ -33,5 +60,17 @@ jobs:
         SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
         SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
         RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+        FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}
       run: |
         python app.py
+
+    # GitHub, 60 gün boyunca commit gelmeyen repolarda planlı workflow'ları sessizce kapatır.
+    # Bu adım workflow'u her çalışmada yeniden "aktif" işaretler.
+    - name: Workflow'u Aktif Tut
+      if: always()
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh api -X PUT "repos/${{ github.repository }}/actions/workflows/main.yml/enable"
+        gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable" || true
