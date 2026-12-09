@@ -1,5 +1,7 @@
 import os
+import sys
 import time
+from zoneinfo import ZoneInfo
 import psycopg2
 import smtplib
 from email.mime.text import MIMEText
@@ -16,6 +18,14 @@ from webdriver_manager.chrome import ChromeDriverManager
 # --- AYARLAR ---
 HESAP_NO = "00470913"
 URL = "https://online.kibtek.com/?lang=tr&t=prepaid"
+
+# ZAMANLAMA
+# KIBTEK her gün 00:00 - 08:30 (Atina saati) arası bakımda.
+ATHENS = ZoneInfo("Europe/Athens")
+BAKIM_BITIS = (8, 30)          # Bu saatten önce siteye hiç gidilmez
+DENEME_SAYISI = 3              # Bir çalışmada kaç kez denensin
+DENEMELER_ARASI_SN = 90        # Denemeler arası bekleme
+FORCE_RUN = os.environ.get("FORCE_RUN") == "1"   # Manuel çalıştırmada kontrolleri atla
 
 # GÜVENLİK
 DATABASE_URL = os.environ.get("DATABASE_URL")
@@ -66,8 +76,12 @@ def get_balance():
         service = Service(ChromeDriverManager().install())
         driver = webdriver.Chrome(service=service, options=chrome_options)
     except Exception as e:
-        print(f"Driver başlatma hatası: {e}")
-        return None
+        print(f"webdriver-manager ile başlatılamadı ({e}), Selenium Manager deneniyor...")
+        try:
+            driver = webdriver.Chrome(options=chrome_options)
+        except Exception as e2:
+            print(f"Driver başlatma hatası: {e2}")
+            return None
     
     try:
         print("1. Siteye gidiliyor...")
@@ -106,44 +120,92 @@ def get_balance():
     finally:
         driver.quit()
 
+def athens_now():
+    return datetime.now(ATHENS)
+
+def bugun_kayit_var_mi(conn):
+    """Bugün bakım bittikten sonra (08:30 Atina) alınmış bir okuma var mı?"""
+    simdi = athens_now()
+    esik = simdi.replace(hour=BAKIM_BITIS[0], minute=BAKIM_BITIS[1], second=0, microsecond=0)
+    c = conn.cursor()
+    c.execute(
+        "SELECT 1 FROM readings WHERE account_no = %s AND date_time >= %s LIMIT 1",
+        (HESAP_NO, esik.strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    var = c.fetchone() is not None
+    c.close()
+    return var
+
+def get_balance_with_retry():
+    for deneme in range(1, DENEME_SAYISI + 1):
+        print(f"--- Deneme {deneme}/{DENEME_SAYISI} ---")
+        bakiye = get_balance()
+        if bakiye is not None:
+            return bakiye
+        if deneme < DENEME_SAYISI:
+            print(f"{DENEMELER_ARASI_SN} sn sonra tekrar denenecek...")
+            time.sleep(DENEMELER_ARASI_SN)
+    return None
+
 def main():
     print("Program Başlıyor...")
-    
+    simdi = athens_now()
+    print(f"Atina saati: {simdi.strftime('%Y-%m-%d %H:%M:%S %Z')}")
+
     if not DATABASE_URL:
         print("HATA: DATABASE_URL bulunamadı!")
-        return
+        sys.exit(1)
 
-    bakiye = get_balance()
-    
-    if bakiye is not None:
+    if not FORCE_RUN:
+        # 1) Bakım saatindeysek hiç deneme
+        if (simdi.hour, simdi.minute) < BAKIM_BITIS:
+            print("KIBTEK bakım saatinde (00:00-08:30). Çalışma atlanıyor.")
+            return
+        # 2) Bugünün verisi zaten alındıysa yedek çalışmaları atla
         try:
             conn = psycopg2.connect(DATABASE_URL)
-            c = conn.cursor()
-            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            
-            c.execute("INSERT INTO readings (date_time, account_no, balance) VALUES (%s, %s, %s)", 
-                      (now, HESAP_NO, bakiye))
-            conn.commit()
-            c.close()
+            zaten_var = bugun_kayit_var_mi(conn)
             conn.close()
-            print(f"\n✅ İŞLEM BAŞARILI!\nKayıt Zamanı: {now}\nKaydedilen Tutar: {bakiye} TL")
-            
-            # --- YÜZDE HESAPLAMA VE MAİL KONTROLÜ ---
-            if bakiye >= 7000:
-                percent = 100.0
-            elif bakiye <= 500:
-                percent = (bakiye / 500) * 5.0
-            else:
-                percent = 5 + ((bakiye - 500) / 6500) * 95
-                
-            if percent <= 10.0:
-                print("Bakiye %10 veya altına düştü! Uyarı maili tetikleniyor...")
-                send_alert_email(bakiye, percent)
-                
         except Exception as e:
-            print(f"Veritabanı kayıt hatası: {e}")
+            print(f"Günlük kayıt kontrolü yapılamadı, yine de devam ediliyor: {e}")
+            zaten_var = False
+        if zaten_var:
+            print("✅ Bugünün okuması zaten alınmış. Yedek çalışma atlanıyor.")
+            return
+
+    bakiye = get_balance_with_retry()
+
+    if bakiye is None:
+        print("\n❌ İŞLEM BAŞARISIZ. (Bir sonraki planlı çalışmada tekrar denenecek)")
+        sys.exit(1)
+
+    try:
+        conn = psycopg2.connect(DATABASE_URL)
+        c = conn.cursor()
+        # Kayıt zamanı artık Atina saatiyle tutuluyor (eskiden sunucunun UTC saatiydi)
+        now = athens_now().strftime("%Y-%m-%d %H:%M:%S")
+
+        c.execute("INSERT INTO readings (date_time, account_no, balance) VALUES (%s, %s, %s)",
+                  (now, HESAP_NO, bakiye))
+        conn.commit()
+        c.close()
+        conn.close()
+        print(f"\n✅ İŞLEM BAŞARILI!\nKayıt Zamanı (Atina): {now}\nKaydedilen Tutar: {bakiye} TL")
+    except Exception as e:
+        print(f"Veritabanı kayıt hatası: {e}")
+        sys.exit(1)
+
+    # --- YÜZDE HESAPLAMA VE MAİL KONTROLÜ ---
+    if bakiye >= 7000:
+        percent = 100.0
+    elif bakiye <= 500:
+        percent = (bakiye / 500) * 5.0
     else:
-        print("\n❌ İŞLEM BAŞARISIZ.")
+        percent = 5 + ((bakiye - 500) / 6500) * 95
+
+    if percent <= 10.0:
+        print("Bakiye %10 veya altına düştü! Uyarı maili tetikleniyor...")
+        send_alert_email(bakiye, percent)
 
 if __name__ == "__main__":
     main()
